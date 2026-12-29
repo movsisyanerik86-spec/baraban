@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AR-барабаны</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#17132b;color:#f6f1ff;font:15px system-ui,sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+#stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+canvas{max-width:100%;max-height:100%;touch-action:none}
+#bar,#set{display:flex;flex-wrap:wrap;gap:6px;padding:8px;justify-content:center;align-items:center}
+#set[hidden]{display:none}
+button,select{font:inherit;padding:9px 12px;border-radius:8px;border:1px solid #6d5fa8;background:#2a2250;color:inherit}
+button.on{background:#ffd23f;color:#17132b}
+label{display:flex;gap:6px;align-items:center}
+#msg{text-align:center;padding:4px;min-height:24px}
+</style>
+</head>
+<body>
+<div id="msg">Нажмите «Старт» и разрешите доступ к камере</div>
+<div id="stage"><canvas id="view" width="640" height="480"></canvas></div>
+<div id="bar">
+ <button id="start">Старт</button>
+ <select id="mode"><option value="free">Свободная игра</option><option value="step">Учёба по шагам</option><option value="rhythm">Ритм-игра</option></select>
+ <button id="c0">Калибровать палочку 1</button>
+ <button id="c1">Калибровать палочку 2</button>
+ <button id="gear">Настройки</button>
+</div>
+<div id="set" hidden>
+ <label>Оттенок ± <input id="dh" type="range" min="4" max="40" value="14"></label>
+ <label>Насыщенность от <input id="smin" type="range" min="20" max="90" value="45"></label>
+ <label>Яркость от <input id="vmin" type="range" min="10" max="90" value="30"></label>
+ <label>Порог удара <input id="thr" type="range" min="2" max="30" value="8"></label>
+ <label>Упреждение, мс <input id="lead" type="range" min="0" max="70" value="25"></label>
+ <label><input id="mask" type="checkbox"> Показать маску</label>
+</div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), cv=$('view'), g=cv.getContext('2d');
+const video=document.createElement('video'); video.playsInline=video.muted=true;
+const small=document.createElement('canvas'), sg=small.getContext('2d',{willReadFrequently:true});
+const say=t=>{$('msg').textContent=t};
+
+// Зоны в долях кадра: центр (x,y) и радиусы (rx,ry)
+const ZONES=[
+ {id:'hat',  name:'хай-хэт',        x:.14,y:.62,rx:.12,ry:.055,color:'#ffd23f'},
+ {id:'snare',name:'малый барабан',  x:.37,y:.80,rx:.13,ry:.08, color:'#ff5d8f'},
+ {id:'tom',  name:'том',            x:.65,y:.80,rx:.13,ry:.08, color:'#3ee6c1'},
+ {id:'crash',name:'крэш',           x:.86,y:.50,rx:.12,ry:.055,color:'#8fb4ff'}
+];
+// Палочки: h — оттенок маркера (0..360), по умолчанию зелёный и розовый
+let sticks=[{h:120},{h:330}].map(s=>({...s,prev:null,v:0,armed:{},seen:0}));
+try{const h=JSON.parse(localStorage.getItem('hues'));h&&h.forEach((v,i)=>sticks[i].h=v)}catch(e){}
+
+/* ---------- ЗВУК: сэмплы синтезируются один раз и лежат в памяти ---------- */
+let ac, out; const buf={};
+function makeSound(sec,fn){
+ const sr=ac.sampleRate,b=ac.createBuffer(1,sr*sec,sr),d=b.getChannelData(0);
+ let last=0,phase=0;
+ for(let i=0;i<d.length;i++){
+  const n=Math.random()*2-1, hp=n-last; last=n; // hp — «яркий» шум для тарелок
+  d[i]=fn(i/sr,n,hp,f=>Math.sin(phase+=2*Math.PI*f/sr))*Math.min(1,(d.length-i)/500);
+ }
+ return b;
+}
+function initAudio(){
+ ac=new (window.AudioContext||window.webkitAudioContext)({latencyHint:'interactive'});
+ out=ac.createDynamicsCompressor(); out.connect(ac.destination);
+ buf.hat=makeSound(.12,(t,n,hp)=>hp*.4*Math.exp(-t*45));
+ buf.snare=makeSound(.3,(t,n,hp,osc)=>n*.6*Math.exp(-t*18)+osc(185)*.6*Math.exp(-t*25));
+ buf.tom=makeSound(.5,(t,n,hp,osc)=>osc(95+80*Math.exp(-t*20))*.9*Math.exp(-t*9)+n*.1*Math.exp(-t*60));
+ buf.crash=makeSound(1.6,(t,n,hp)=>(hp*.3+n*.15)*Math.exp(-t*2.8));
+ buf.click=makeSound(.04,(t,n,hp,osc)=>osc(1500)*.3*Math.exp(-t*120));
+}
+function play(id,vol=1,when=0){
+ const s=ac.createBufferSource(),gn=ac.createGain();
+ s.buffer=buf[id]; gn.gain.value=vol; s.connect(gn).connect(out); s.start(when);
+}
+function speak(t){
+ if(!window.speechSynthesis)return;
+ speechSynthesis.cancel();
+ const u=new SpeechSynthesisUtterance(t); u.lang='ru-RU'; u.rate=1.15; speechSynthesis.speak(u);
+}
+
+/* ---------- ТРЕКИНГ ЦВЕТА ---------- */
+function hsv(r,gr,b){
+ const M=Math.max(r,gr,b),d=M-Math.min(r,gr,b); let h=0;
+ if(d){h=M===r?(gr-b)/d:M===gr?(b-r)/d+2:(r-gr)/d+4;h=(h*60+360)%360}
+ return [h,M?d/M*100:0,M/2.55];
+}
+let mask,stack;
+// Ищем связные пятна нужного цвета и берём лучшее (крупное и близкое к прошлой позиции)
+function findBlob(px,W,H,st){
+ const dh=+$('dh').value,sm=+$('smin').value,vm=+$('vmin').value;
+ for(let i=0;i<W*H;i++){
+  const j=i*4,[h,s,v]=hsv(px[j],px[j+1],px[j+2]); let d=Math.abs(h-st.h); if(d>180)d=360-d;
+  mask[i]=d<=dh&&s>=sm&&v>=vm?1:0;
+ }
+ let best=null,score=0;
+ for(let i=0;i<W*H;i++){
+  if(mask[i]!==1)continue;
+  let top=0,n=0,sx=0,sy=0; stack[top++]=i; mask[i]=2;
+  while(top){
+   const p=stack[--top],x=p%W,y=p/W|0; n++; sx+=x; sy+=y;
+   for(const q of [x>0?p-1:-1,x<W-1?p+1:-1,p-W,p+W])
+    if(q>=0&&q<W*H&&mask[q]===1){mask[q]=2;stack[top++]=q}
+  }
+  if(n<6)continue; // мелкий шум
+  const x=sx/n/W,y=sy/n/H;
+  const sc=n/(1+(st.prev?Math.hypot(x-st.prev.x,y-st.prev.y)*8:0));
+  if(sc>score){score=sc;best={x,y}}
+ }
+ return best;
+}
+
+/* ---------- УДАР: пересечение отрезка с эллипсом (защита от проскакивания) ---------- */
+function segHits(a,b,z){
+ // переводим эллипс в единичный круг и ищем ближайшую к центру точку отрезка
+ const ax=(a.x-z.x)/z.rx,ay=(a.y-z.y)/z.ry,dx=(b.x-a.x)/z.rx,dy=(b.y-a.y)/z.ry;
+ const t=Math.max(0,Math.min(1,-(ax*dx+ay*dy)/(dx*dx+dy*dy||1)));
+ return Math.hypot(ax+dx*t,ay+dy*t)<=1;
+}
+function track(st,p,time){
+ if(!p){if(time-st.seen>150)st.prev=null;return}
+ const a=st.prev; st.seen=time;
+ if(a){
+  const dt=Math.max(.008,(time-a.t)/1000),vy=(p.y-a.y)/dt; // доли высоты кадра в секунду
+  const lead=+$('lead').value/1000;
+  // упреждение: продлеваем движение вниз, компенсируя задержку камеры
+  const q=vy>0?{x:p.x+(p.x-a.x)/dt*lead,y:p.y+vy*lead}:p;
+  for(const z of ZONES){
+   const inside=segHits(q,q,z);
+   // взводим заново только после выхода вверх из зоны
+   if(!inside&&vy<0&&p.y<z.y-z.ry*.7)st.armed[z.id]=true;
+   if(st.armed[z.id]!==false&&vy>$('thr').value/10&&a.y<z.y&&segHits(a,q,z)){
+    st.armed[z.id]=false; hit(z,Math.min(1,.25+vy/4),time);
+   }
+  }
+ }
+ st.prev={x:p.x,y:p.y,t:time};
+}
+
+/* ---------- ИНСТРУКТОР ---------- */
+const PATTERN=['hat','hat','snare','hat','hat','tom','snare','crash'];
+let notes=[],step=0,bpm=60,score=0,total=0,roundEnd=0;
+const zone=id=>ZONES.find(z=>z.id===id);
+function newRound(){
+ const now=performance.now(),beat=60000/bpm,first=now+4500;
+ notes=PATTERN.map((id,i)=>({id,t:first+i*beat,done:false}));
+ roundEnd=first+PATTERN.length*beat+600; score=0; total=notes.length;
+ // отсчёт четырьмя щелчками
+ for(let i=0;i<4;i++)play('click',1,ac.currentTime+(first-now-(4-i)*beat>0?(first-now-(4-i)*beat)/1000:0));
+ notes.forEach(n=>play('click',.35,ac.currentTime+(n.t-now)/1000));
+ speak('Приготовься. Четыре щелчка, потом играй. Держи ритм');
+}
+function setMode(){
+ notes=[];step=0;bpm=60;roundEnd=0;
+ const m=$('mode').value;
+ if(!ac)return;
+ if(m==='step'){speak('Бей '+zone(PATTERN[0]).name)}
+ else if(m==='rhythm')newRound();
+ else {speechSynthesis?.cancel();say('Играйте свободно')}
+}
+function hit(z,vol,time){
+ play(z.id,vol); z.flash=performance.now(); z.power=vol;
+ const m=$('mode').value;
+ if(m==='step'&&z.id===PATTERN[step%PATTERN.length]){
+  step++;
+  const next=zone(PATTERN[step%PATTERN.length]);
+  speak((step%PATTERN.length?'':'Отлично! ')+'Бей '+next.name);
+ }
+ if(m==='rhythm'){
+  const n=notes.find(n=>!n.done&&n.id===z.id&&Math.abs(n.t-time)<220);
+  if(n){n.done=true;score++}
+ }
+}
+
+/* ---------- КАДР И ОТРИСОВКА ---------- */
+function processFrame(time){
+ const W=small.width,H=small.height;
+ sg.setTransform(-1,0,0,1,W,0); sg.drawImage(video,0,0,W,H); // зеркало
+ const img=sg.getImageData(0,0,W,H),px=img.data;
+ const src=new Uint8ClampedArray(px); // копия без раскраски маски
+ sticks.forEach(st=>{
+  const p=findBlob(src,W,H,st);
+  if($('mask').checked)for(let i=0;i<W*H;i++)if(mask[i])px.set(st===sticks[0]?[0,255,0]:[255,0,255],i*4);
+  track(st,p,time);
+ });
+ if($('mask').checked){sg.putImageData(img,0,0)}
+}
+function draw(){
+ const W=cv.width,H=cv.height,now=performance.now(),m=$('mode').value;
+ if($('mask').checked)g.drawImage(small,0,0,W,H);
+ else{g.save();g.translate(W,0);g.scale(-1,1);g.drawImage(video,0,0,W,H);g.restore()}
+ g.textAlign='center'; g.font=`bold ${H/28}px system-ui`;
+ for(const z of ZONES){
+  const k=Math.max(0,1-(now-(z.flash||0))/250), s=1+k*.15*z.power||1;
+  g.beginPath();g.ellipse(z.x*W,z.y*H,z.rx*W*s,z.ry*H*s,0,0,7);
+  g.fillStyle=g.strokeStyle=z.color;
+  g.globalAlpha=.25+.65*k;g.fill();g.globalAlpha=1;
+  const target=m==='step'&&PATTERN[step%PATTERN.length]===z.id;
+  g.lineWidth=target?10+4*Math.sin(now/120):3; if(target)g.strokeStyle='#fff'; g.stroke();
+  g.fillStyle='#fff';g.fillText(z.name,z.x*W,z.y*H+H/90);
+ }
+ // падающие ноты: долетают до зоны точно в момент удара
+ for(const n of notes){
+  const left=(n.t-now)/2000; if(n.done||left>1||left<-.1)continue;
+  const z=zone(n.id);
+  g.beginPath();g.arc(z.x*W,(z.y-left*z.y)*H,H/35,0,7);g.fillStyle=z.color;g.fill();g.stroke();
+ }
+ sticks.forEach((st,i)=>{if(!st.prev)return;
+  g.beginPath();g.arc(st.prev.x*W,st.prev.y*H,12,0,7);g.lineWidth=4;g.strokeStyle=`hsl(${st.h} 100% 60%)`;g.stroke();
+  g.fillStyle='#fff';g.fillText(i+1,st.prev.x*W,st.prev.y*H-16)});
+ if(m==='rhythm'&&roundEnd){
+  say(`Темп ${bpm}. Попадания: ${score} из ${total}`);
+  if(now>roundEnd){
+   const good=score/total>=.75; if(good)bpm=Math.min(120,bpm+8);
+   newRound();
+   speak(good?'Отлично, ускоряемся!':'Ещё раз. Слушай щелчки');
+  }
+ }else if(m==='step')say('Бей: '+zone(PATTERN[step%PATTERN.length]).name);
+}
+function loop(){ draw(); requestAnimationFrame(loop) }
+function frames(){
+ if(video.requestVideoFrameCallback){
+  const f=(now,meta)=>{processFrame(meta.captureTime||now);video.requestVideoFrameCallback(f)};
+  video.requestVideoFrameCallback(f);
+ }else{
+  let last=-1;
+  const f=now=>{if(video.currentTime!==last){last=video.currentTime;processFrame(now)}requestAnimationFrame(f)};
+  requestAnimationFrame(f);
+ }
+}
+
+/* ---------- УПРАВЛЕНИЕ ---------- */
+$('start').onclick=async()=>{
+ try{
+  initAudio(); await ac.resume(); speak('Привет! Сначала откалибруй палочки');
+  const stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:'user',width:{ideal:640},height:{ideal:480},frameRate:{ideal:60}}});
+  video.srcObject=stream; await video.play();
+  cv.width=video.videoWidth;cv.height=video.videoHeight;
+  small.width=320;small.height=Math.round(320*cv.height/cv.width);
+  mask=new Uint8Array(small.width*small.height);stack=new Int32Array(mask.length);
+  $('start').hidden=true;
+  say(`Камера ${cv.width}×${cv.height}, ${Math.round(stream.getVideoTracks()[0].getSettings().frameRate||30)} к/с`);
+  frames();loop();if($('mode').value!=='free')setMode();navigator.wakeLock?.request('screen').catch(()=>{});
+ }catch(e){say('Камера недоступна: '+e.message+'. Нужен адрес https:// и разрешение на камеру')}
+};
+let calib=-1;
+[0,1].forEach(i=>$('c'+i).onclick=()=>{calib=i;$('c'+i).classList.add('on');say('Коснитесь маркера палочки '+(i+1)+' на экране')});
+cv.onpointerdown=e=>{
+ if(calib<0||!video.videoWidth)return;
+ const r=cv.getBoundingClientRect(),W=small.width,H=small.height;
+ const x=Math.round((e.clientX-r.left)/r.width*W),y=Math.round((e.clientY-r.top)/r.height*H);
+ sg.setTransform(-1,0,0,1,W,0);sg.drawImage(video,0,0,W,H);
+ const d=sg.getImageData(x-3,y-3,7,7).data; let sx=0,sy=0;
+ for(let j=0;j<d.length;j+=4){const [h,s]=hsv(d[j],d[j+1],d[j+2]);sx+=Math.cos(h*Math.PI/180)*s;sy+=Math.sin(h*Math.PI/180)*s}
+ sticks[calib].h=(Math.atan2(sy,sx)*180/Math.PI+360)%360; sticks[calib].prev=null;
+ try{localStorage.setItem('hues',JSON.stringify(sticks.map(s=>s.h)))}catch(err){}
+ $('c'+calib).classList.remove('on');say('Палочка '+(calib+1)+' откалибрована');calib=-1;
+};
+$('gear').onclick=()=>$('set').hidden=!$('set').hidden;
+$('mode').onchange=setMode;
+// после сворачивания браузера возобновляем звук
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)ac?.resume()});
+</script>
+</body>
+</html>
